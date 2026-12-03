@@ -8,7 +8,8 @@ use role::CanStartElection;
 pub use role::{Candidate, Follower, InitialRole, Leader};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use tokio::sync::mpsc;
+use std::fmt;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -17,9 +18,57 @@ pub enum Outgoing {
     Reply { to: NodeId, message: Message },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub term: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotLeader;
+
+impl fmt::Display for NotLeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("node is not the leader")
+    }
+}
+
+impl std::error::Error for NotLeader {}
+
+#[derive(Debug)]
+pub struct ClientRequest {
+    pub data: Vec<u8>,
+    /// 리더의 로컬 로그에 기록한 인덱스(1부터 시작) 또는 거절 사유를 돌려준다.
+    pub reply_to: oneshot::Sender<Result<usize, NotLeader>>,
+}
+
+enum Input {
+    Peer(Message),
+    Client(ClientRequest),
+}
+
+impl Input {
+    async fn recv(
+        peers: &mut mpsc::Receiver<Message>,
+        clients: Option<&mut mpsc::Receiver<ClientRequest>>,
+    ) -> Option<Self> {
+        let peer = async { peers.recv().await.map(Self::Peer) };
+        let Some(clients) = clients else {
+            return peer.await;
+        };
+        tokio::select! {
+            message = peer => message,
+            Some(request) = clients.recv() => Some(Self::Client(request)),
+        }
+    }
+}
+
 pub struct Node<R> {
     id: NodeId,
     current_term: u64,
+    log: Vec<LogEntry>,
+    commit_index: usize,
+    last_applied: usize,
     peers: HashMap<NodeId, mpsc::Sender<Message>>,
     role: R,
 }
@@ -30,6 +79,9 @@ impl<R> Node<R> {
         Self {
             id,
             current_term: 0,
+            log: Vec::new(),
+            commit_index: 0,
+            last_applied: 0,
             peers,
             role,
         }
@@ -49,10 +101,13 @@ impl<R> Node<R> {
 
     fn with_role<S>(self, role: S) -> Node<S> {
         Node {
+            role,
             id: self.id,
             current_term: self.current_term,
+            log: self.log,
+            commit_index: self.commit_index,
+            last_applied: self.last_applied,
             peers: self.peers,
-            role,
         }
     }
 
@@ -111,6 +166,11 @@ impl<R> Node<R> {
         let ballot = self.new_ballot();
         self.with_role(ballot)
     }
+
+    fn become_leader(self) -> Node<Leader> {
+        let leader = Leader::new(self.peers.keys().copied(), self.log.len() + 1);
+        self.with_role(leader)
+    }
 }
 
 pub type Active = Box<dyn ActiveNode>;
@@ -142,6 +202,11 @@ pub trait ActiveNode: NodeInfo + Send {
     fn deadline(&self) -> Instant;
     fn on_message(self: Box<Self>, message: Message) -> Step;
     fn on_timeout(self: Box<Self>) -> Step;
+
+    /// 리더의 로컬 로그에 데이터를 추가하고 1부터 시작하는 인덱스를 반환한다.
+    fn on_client_data(&mut self, _data: Vec<u8>) -> Result<usize, NotLeader> {
+        Err(NotLeader)
+    }
 }
 
 impl ActiveNode for Node<Follower> {
@@ -169,10 +234,6 @@ impl Node<Candidate> {
         }
         let request = self.message(MessageBody::Request(Request::RequestVote));
         (self, Some(Outgoing::Broadcast(request)))
-    }
-
-    fn become_leader(self) -> Node<Leader> {
-        self.with_role(Leader::new())
     }
 
     fn win_election(self) -> Step {
@@ -243,6 +304,14 @@ impl ActiveNode for Node<Leader> {
         let heartbeat = self.heartbeat();
         (self, Some(Outgoing::Broadcast(heartbeat)))
     }
+
+    fn on_client_data(&mut self, data: Vec<u8>) -> Result<usize, NotLeader> {
+        self.log.push(LogEntry {
+            term: self.current_term,
+            data,
+        });
+        Ok(self.log.len())
+    }
 }
 
 /// 초기 역할에 맞는 노드를 생성한다.
@@ -251,24 +320,47 @@ pub fn new_node(
     initial_role: InitialRole,
     peers: HashMap<NodeId, mpsc::Sender<Message>>,
 ) -> Active {
+    let node = Node::new(id, initial_role, peers);
     match initial_role {
-        InitialRole::Follower => Box::new(Node::new(id, Follower::new(), peers)),
-        InitialRole::Leader => Box::new(Node::new(id, Leader::new(), peers)),
+        InitialRole::Follower => Box::new(node.with_role(Follower::new())),
+        InitialRole::Leader => Box::new(node.become_leader()),
     }
 }
 
 impl dyn ActiveNode {
     /// 수신 채널이 닫힐 때까지 이벤트를 처리하고 마지막 노드를 반환한다.
-    pub async fn run_node(mut self: Box<Self>, mut inbox: mpsc::Receiver<Message>) -> Active {
+    pub async fn run_node(self: Box<Self>, inbox: mpsc::Receiver<Message>) -> Active {
+        self.run_loop(inbox, None).await
+    }
+
+    /// 피어 채널이 닫힐 때까지 피어 메시지와 클라이언트 요청을 함께 처리한다.
+    pub async fn run_node_with_clients(
+        self: Box<Self>,
+        inbox: mpsc::Receiver<Message>,
+        clients: mpsc::Receiver<ClientRequest>,
+    ) -> Active {
+        self.run_loop(inbox, Some(clients)).await
+    }
+
+    async fn run_loop(
+        mut self: Box<Self>,
+        mut inbox: mpsc::Receiver<Message>,
+        mut clients: Option<mpsc::Receiver<ClientRequest>>,
+    ) -> Active {
         let mut outbox = Outbox::default();
         loop {
             let (next, outgoing) = tokio::select! {
                 biased;
                 () = sleep_until(self.deadline()) => self.on_timeout(),
                 Some(()) = outbox.finish_next() => continue,
-                incoming = inbox.recv() => {
-                    let Some(message) = incoming else { return self };
-                    self.on_message(message)
+                input = Input::recv(&mut inbox, clients.as_mut()) => match input {
+                    Some(Input::Peer(message)) => self.on_message(message),
+                    Some(Input::Client(request)) => {
+                        let result = self.on_client_data(request.data);
+                        let _ = request.reply_to.send(result);
+                        continue;
+                    }
+                    None => return self,
                 }
             };
             self = next;
@@ -349,6 +441,123 @@ mod tests {
     fn assert_election_interval(deadline: Instant) {
         let remaining = deadline - Instant::now();
         assert!((Duration::from_millis(150)..=Duration::from_millis(300)).contains(&remaining));
+    }
+
+    // 리더는 데이터를 현재 임기의 로그에 순서대로 추가하고, 커밋·적용 인덱스와 피어별 다음 인덱스는 그대로 둔다.
+    #[test]
+    fn leader_appends_client_data_without_advancing_replication() {
+        let peers = [NODE_ID, 1, 2].map(|id| (id, mpsc::channel(1).0));
+        let mut leader = Node::new(NODE_ID, Follower::new(), peers.into())
+            .start_election()
+            .become_leader();
+        assert_eq!(leader.on_client_data(vec![]), Ok(1));
+        assert_eq!(leader.on_client_data(vec![0, 255]), Ok(2));
+        assert_eq!(
+            leader.log,
+            [
+                LogEntry {
+                    term: 1,
+                    data: vec![]
+                },
+                LogEntry {
+                    term: 1,
+                    data: vec![0, 255]
+                },
+            ]
+        );
+        assert_eq!((leader.commit_index, leader.last_applied), (0, 0));
+        assert_eq!(leader.role.next_index(), &HashMap::from([(1, 1), (2, 1)]));
+    }
+
+    // 리더가 물러나면 팔로워와 후보자는 제출을 거절하고, 재선출된 리더는 기존 로그와 적용 상태를 이어받아 피어별 다음 인덱스를 3으로 초기화한다.
+    #[test]
+    fn reelection_preserves_log_and_reinitializes_replication() {
+        let peers = HashMap::from([(1, mpsc::channel(1).0), (2, mpsc::channel(1).0)]);
+        let mut leader = Node::new(NODE_ID, InitialRole::Leader, peers).become_leader();
+        assert_eq!(leader.on_client_data(vec![10]), Ok(1));
+        assert_eq!(leader.on_client_data(vec![20]), Ok(2));
+        // 이전 임기에 2번까지 커밋하고 1번까지 적용한 상태를 재현한다.
+        leader.commit_index = 2;
+        leader.last_applied = 1;
+
+        let mut follower = leader.with_role(Follower::new());
+        assert_eq!(follower.on_client_data(vec![30]), Err(NotLeader));
+        let mut candidate = follower.start_election();
+        assert_eq!(candidate.on_client_data(vec![40]), Err(NotLeader));
+        let mut leader = candidate.become_leader();
+        assert_eq!(leader.role.next_index(), &HashMap::from([(1, 3), (2, 3)]));
+        assert_eq!(leader.on_client_data(vec![50]), Ok(3));
+        assert_eq!(
+            leader.log,
+            [
+                LogEntry {
+                    term: 0,
+                    data: vec![10]
+                },
+                LogEntry {
+                    term: 0,
+                    data: vec![20]
+                },
+                LogEntry {
+                    term: 1,
+                    data: vec![50]
+                },
+            ]
+        );
+        assert_eq!((leader.commit_index, leader.last_applied), (2, 1));
+    }
+
+    // 리더는 로그 위치를 돌려주고 50ms에 하트비트를 보내며, 강등 후에는 제출을 거절하고 클라이언트 채널이 닫혀도 피어 요청을 처리한다.
+    #[tokio::test(start_paused = true)]
+    async fn client_submissions_use_a_separate_channel_and_preserve_heartbeats() {
+        let (peer, mut from_node) = mpsc::channel(2);
+        let (to_node, inbox) = mpsc::channel(1);
+        let (client, clients) = mpsc::channel(2);
+        let node = new_node(NODE_ID, InitialRole::Leader, HashMap::from([(1, peer)]));
+        let start = Instant::now();
+        let task = tokio::spawn(node.run_node_with_clients(inbox, clients));
+        advance(Duration::from_millis(20)).await;
+        for index in 1..=2 {
+            let (reply_to, reply) = oneshot::channel();
+            client
+                .send(ClientRequest {
+                    data: vec![42],
+                    reply_to,
+                })
+                .await
+                .unwrap();
+            assert_eq!(reply.await.unwrap(), Ok(index));
+        }
+        assert_eq!(
+            from_node.recv().await,
+            Some(request(NODE_ID, 0, Request::Heartbeat))
+        );
+        assert_eq!(Instant::now() - start, EXPECTED_HEARTBEAT_INTERVAL);
+        to_node
+            .send(request(1, 2, Request::RequestVote))
+            .await
+            .unwrap();
+        assert_eq!(from_node.recv().await, Some(vote(NODE_ID, 0, 2, true)));
+        let (reply_to, reply) = oneshot::channel();
+        client
+            .send(ClientRequest {
+                data: vec![13],
+                reply_to,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.await.unwrap(), Err(NotLeader));
+        drop(client);
+        to_node
+            .send(request(1, 2, Request::Heartbeat))
+            .await
+            .unwrap();
+        assert_eq!(
+            from_node.recv().await,
+            Some(heartbeat_response(NODE_ID, 2, true))
+        );
+        drop(to_node);
+        assert_eq!(task.await.unwrap().current_term(), 2);
     }
 
     // 팔로워는 지정한 ID와 임기 0으로 시작하고 첫 선거 마감은 생성 시점에서 150~300ms 뒤다.

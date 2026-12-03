@@ -1,5 +1,5 @@
 use crate::message::NodeId;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -73,13 +73,19 @@ impl Candidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leader {
     heartbeat_deadline: Instant,
+    next_index: HashMap<NodeId, usize>,
 }
 
 impl Leader {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(peers: impl Iterator<Item = NodeId>, first_unsent_index: usize) -> Self {
         Self {
             heartbeat_deadline: Instant::now() + HEARTBEAT_INTERVAL,
+            next_index: peers.map(|id| (id, first_unsent_index)).collect(),
         }
+    }
+
+    pub fn next_index(&self) -> &HashMap<NodeId, usize> {
+        &self.next_index
     }
 
     pub fn heartbeat_deadline(&self) -> Instant {
