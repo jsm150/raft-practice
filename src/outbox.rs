@@ -22,7 +22,7 @@ impl Outbox {
                     self.schedule_to(sender, message.clone(), when_full);
                 }
             }
-            Outgoing::Reply {
+            Outgoing::Unicast {
                 to,
                 message,
                 when_full,

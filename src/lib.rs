@@ -1,14 +1,16 @@
 pub mod message;
 mod outbox;
+mod replication;
 mod role;
 
+pub use message::{Command, LogEntry};
 use message::{Message, MessageBody, NodeId, Request, Response};
 use outbox::Outbox;
 use role::CanStartElection;
 pub use role::{Candidate, Follower, InitialRole, Leader};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::fmt;
+use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 
@@ -25,7 +27,7 @@ pub enum Outgoing {
         message: Message,
         when_full: WhenFull,
     },
-    Reply {
+    Unicast {
         to: NodeId,
         message: Message,
         when_full: WhenFull,
@@ -37,8 +39,8 @@ impl Outgoing {
         Self::Broadcast { message, when_full }
     }
 
-    pub fn reply(to: NodeId, message: Message, when_full: WhenFull) -> Self {
-        Self::Reply {
+    pub fn send_to(to: NodeId, message: Message, when_full: WhenFull) -> Self {
+        Self::Unicast {
             to,
             message,
             when_full,
@@ -46,28 +48,19 @@ impl Outgoing {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogEntry {
-    pub term: u64,
-    pub data: Vec<u8>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ClientError {
+    #[error("node is not the leader")]
+    NotLeader,
+    #[error("write outcome is unknown")]
+    OutcomeUnknown,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NotLeader;
-
-impl fmt::Display for NotLeader {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("node is not the leader")
-    }
-}
-
-impl std::error::Error for NotLeader {}
 
 #[derive(Debug)]
 pub struct ClientRequest {
-    pub data: Vec<u8>,
-    /// 리더의 로컬 로그에 기록한 인덱스(1부터 시작) 또는 거절 사유를 돌려준다.
-    pub reply_to: oneshot::Sender<Result<usize, NotLeader>>,
+    pub command: Command,
+    /// 커밋 후 상태 머신에 적용한 인덱스(1부터 시작)를 돌려준다.
+    pub reply_to: oneshot::Sender<Result<usize, ClientError>>,
 }
 
 enum Input {
@@ -97,6 +90,7 @@ pub struct Node<R> {
     log: Vec<LogEntry>,
     commit_index: usize,
     last_applied: usize,
+    values: HashMap<String, String>,
     peers: HashMap<NodeId, mpsc::Sender<Message>>,
     role: R,
 }
@@ -110,6 +104,7 @@ impl<R> Node<R> {
             log: Vec::new(),
             commit_index: 0,
             last_applied: 0,
+            values: HashMap::new(),
             peers,
             role,
         }
@@ -135,6 +130,7 @@ impl<R> Node<R> {
             log: self.log,
             commit_index: self.commit_index,
             last_applied: self.last_applied,
+            values: self.values,
             peers: self.peers,
         }
     }
@@ -147,12 +143,12 @@ impl<R> Node<R> {
         }
     }
 
-    fn observe_term(&mut self, message: &Message) -> (Ordering, Option<Outgoing>) {
+    fn observe_term(&mut self, message: &Message) -> (Ordering, Vec<Outgoing>) {
         let previous_term = self.current_term;
         let order = message.term.cmp(&previous_term);
         self.current_term = previous_term.max(message.term);
         let (term, response) = match message.body {
-            MessageBody::Request(Request::Heartbeat) => (
+            MessageBody::Request(Request::Heartbeat { .. }) => (
                 self.current_term,
                 Response::Heartbeat {
                     success: !order.is_lt(),
@@ -166,9 +162,13 @@ impl<R> Node<R> {
                     granted: order.is_gt(),
                 },
             ),
-            _ => return (order, None),
+            MessageBody::Request(Request::AppendEntries(ref append)) if order.is_lt() => (
+                self.current_term,
+                Response::AppendEntries(append.reply(message.term, false)),
+            ),
+            _ => return (order, Vec::new()),
         };
-        let reply = Outgoing::reply(
+        let reply = Outgoing::send_to(
             message.from,
             Message {
                 from: self.id,
@@ -177,7 +177,7 @@ impl<R> Node<R> {
             },
             WhenFull::Wait,
         );
-        (order, Some(reply))
+        (order, vec![reply])
     }
 
     fn new_ballot(&mut self) -> Candidate
@@ -203,13 +203,15 @@ impl<R> Node<R> {
 }
 
 pub type Active = Box<dyn ActiveNode>;
-pub type Step = (Active, Option<Outgoing>);
+pub type Step = (Active, Vec<Outgoing>);
 
 /// 역할이 바뀌어도 같은 방식으로 조회하는 노드 정보.
 pub trait NodeInfo {
     fn id(&self) -> NodeId;
     fn current_term(&self) -> u64;
     fn peers(&self) -> &HashMap<NodeId, mpsc::Sender<Message>>;
+    /// 이 노드의 상태 머신에 이미 적용한 값을 조회한다.
+    fn applied_value(&self, key: &str) -> Option<&str>;
 }
 
 impl<R> NodeInfo for Node<R> {
@@ -224,6 +226,10 @@ impl<R> NodeInfo for Node<R> {
     fn peers(&self) -> &HashMap<NodeId, mpsc::Sender<Message>> {
         &self.peers
     }
+
+    fn applied_value(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(String::as_str)
+    }
 }
 
 /// 실행 루프에 다음 상태와 송신할 메시지를 반환한다.
@@ -232,10 +238,12 @@ pub trait ActiveNode: NodeInfo + Send {
     fn on_message(self: Box<Self>, message: Message) -> Step;
     fn on_timeout(self: Box<Self>) -> Step;
 
-    /// 리더의 로컬 로그에 데이터를 추가하고 1부터 시작하는 인덱스를 반환한다.
-    fn on_client_data(&mut self, _data: Vec<u8>) -> Result<usize, NotLeader> {
-        Err(NotLeader)
+    fn on_client_request(&mut self, request: ClientRequest) -> Vec<Outgoing> {
+        let _ = request.reply_to.send(Err(ClientError::NotLeader));
+        Vec::new()
     }
+
+    fn on_stop(&mut self) {}
 }
 
 impl ActiveNode for Node<Follower> {
@@ -262,13 +270,13 @@ impl Node<Candidate> {
             return (*self).win_election();
         }
         let request = self.message(MessageBody::Request(Request::RequestVote));
-        (self, Some(Outgoing::broadcast(request, WhenFull::Wait)))
+        (self, vec![Outgoing::broadcast(request, WhenFull::Wait)])
     }
 
     fn win_election(self) -> Step {
         let mut leader = self.become_leader();
-        let heartbeat = leader.heartbeat(WhenFull::Wait);
-        (Box::new(leader), Some(heartbeat))
+        let heartbeats = leader.heartbeats(WhenFull::Wait);
+        (Box::new(leader), heartbeats)
     }
 }
 
@@ -281,7 +289,7 @@ impl ActiveNode for Node<Candidate> {
         let (order, reply) = self.observe_term(&message);
         let heard_leader = matches!(
             message.body,
-            MessageBody::Request(Request::Heartbeat | Request::Data(_))
+            MessageBody::Request(Request::Heartbeat { .. } | Request::AppendEntries(_))
         );
         if order.is_gt() || (order.is_eq() && heard_leader) {
             return (Box::new((*self).with_role(Follower::new())), reply);
@@ -307,12 +315,17 @@ impl ActiveNode for Node<Candidate> {
 }
 
 impl Node<Leader> {
-    fn heartbeat(&mut self, when_full: WhenFull) -> Outgoing {
+    fn heartbeats(&mut self, when_full: WhenFull) -> Vec<Outgoing> {
         self.role.record_send(Instant::now());
-        Outgoing::broadcast(
-            self.message(MessageBody::Request(Request::Heartbeat)),
-            when_full,
-        )
+        self.peers
+            .keys()
+            .map(|&peer| {
+                let leader_commit = self.commit_index.min(self.role.match_index(peer));
+                let message =
+                    self.message(MessageBody::Request(Request::Heartbeat { leader_commit }));
+                Outgoing::send_to(peer, message, when_full)
+            })
+            .collect()
     }
 }
 
@@ -326,23 +339,30 @@ impl ActiveNode for Node<Leader> {
         if order.is_gt() {
             return (Box::new((*self).with_role(Follower::new())), reply);
         }
-        if reply.is_some() {
+        if order.is_eq()
+            && let MessageBody::Response(Response::AppendEntries(response)) = message.body
+        {
+            let outgoing = self.handle_append_reply(message.from, response);
+            return (self, outgoing);
+        }
+        if !reply.is_empty() {
             self.role.record_send(Instant::now());
         }
         (self, reply)
     }
 
     fn on_timeout(mut self: Box<Self>) -> Step {
-        let heartbeat = self.heartbeat(WhenFull::Skip);
-        (self, Some(heartbeat))
+        let mut outgoing = self.retry_replication();
+        outgoing.extend(self.heartbeats(WhenFull::Skip));
+        (self, outgoing)
     }
 
-    fn on_client_data(&mut self, data: Vec<u8>) -> Result<usize, NotLeader> {
-        self.log.push(LogEntry {
-            term: self.current_term,
-            data,
-        });
-        Ok(self.log.len())
+    fn on_client_request(&mut self, request: ClientRequest) -> Vec<Outgoing> {
+        self.submit(request)
+    }
+
+    fn on_stop(&mut self) {
+        self.role.fail_pending();
     }
 }
 
@@ -388,16 +408,18 @@ impl dyn ActiveNode {
                 input = Input::recv(&mut inbox, clients.as_mut()) => match input {
                     Some(Input::Peer(message)) => self.on_message(message),
                     Some(Input::Client(request)) => {
-                        let result = self.on_client_data(request.data);
-                        let _ = request.reply_to.send(result);
-                        continue;
+                        let outgoing = self.on_client_request(request);
+                        (self, outgoing)
                     }
-                    None => return self,
+                    None => {
+                        self.on_stop();
+                        return self;
+                    }
                 }
             };
             self = next;
-            if let Some(outgoing) = outgoing {
-                outbox.schedule(outgoing, self.peers());
+            for message in outgoing {
+                outbox.schedule(message, self.peers());
             }
         }
     }
@@ -421,6 +443,15 @@ mod tests {
         }
     }
 
+    fn empty_append() -> message::AppendEntries {
+        message::AppendEntries {
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![],
+            leader_commit: 0,
+        }
+    }
+
     fn vote(from: NodeId, term: u64, request_term: u64, granted: bool) -> Message {
         Message {
             from,
@@ -430,6 +461,10 @@ mod tests {
                 granted,
             }),
         }
+    }
+
+    fn heartbeat_request(from: NodeId, term: u64, leader_commit: usize) -> Message {
+        request(from, term, Request::Heartbeat { leader_commit })
     }
 
     fn heartbeat_response(from: NodeId, term: u64, success: bool) -> Message {
@@ -448,17 +483,22 @@ mod tests {
         follower(ids.iter().map(|&id| (id, mpsc::channel(1).0)).collect())
     }
 
+    fn assert_zero_commit_heartbeats(
+        node: &dyn ActiveNode,
+        outgoing: &[Outgoing],
+        when_full: WhenFull,
+    ) {
+        assert_eq!(outgoing.len(), node.peers().len());
+        for &peer in node.peers().keys() {
+            let message = heartbeat_request(node.id(), node.current_term(), 0);
+            assert!(outgoing.contains(&Outgoing::send_to(peer, message, when_full)));
+        }
+    }
+
     fn assert_wins_with_vote(node: Active, voter: NodeId) {
         let term = node.current_term();
-        let id = node.id();
         let (leader, outgoing) = node.on_message(vote(voter, term - 1, term, true));
-        assert_eq!(
-            outgoing,
-            Some(Outgoing::broadcast(
-                request(id, term, Request::Heartbeat),
-                WhenFull::Wait
-            ))
-        );
+        assert_zero_commit_heartbeats(&*leader, &outgoing, WhenFull::Wait);
         assert_eq!(
             leader.deadline(),
             Instant::now() + EXPECTED_HEARTBEAT_INTERVAL
@@ -469,130 +509,13 @@ mod tests {
         let term = node.current_term();
         sleep_until(node.deadline() - Duration::from_millis(1)).await;
         let (node, outgoing) = node.on_message(vote(1, term, term, false));
-        assert_eq!(outgoing, None);
+        assert!(outgoing.is_empty());
         assert_election_interval(node.deadline());
     }
 
     fn assert_election_interval(deadline: Instant) {
         let remaining = deadline - Instant::now();
         assert!((Duration::from_millis(150)..=Duration::from_millis(300)).contains(&remaining));
-    }
-
-    // 리더는 데이터를 현재 임기의 로그에 순서대로 추가하고, 커밋·적용 인덱스와 피어별 다음 인덱스는 그대로 둔다.
-    #[test]
-    fn leader_appends_client_data_without_advancing_replication() {
-        let peers = [NODE_ID, 1, 2].map(|id| (id, mpsc::channel(1).0));
-        let mut leader = Node::new(NODE_ID, Follower::new(), peers.into())
-            .start_election()
-            .become_leader();
-        assert_eq!(leader.on_client_data(vec![]), Ok(1));
-        assert_eq!(leader.on_client_data(vec![0, 255]), Ok(2));
-        assert_eq!(
-            leader.log,
-            [
-                LogEntry {
-                    term: 1,
-                    data: vec![]
-                },
-                LogEntry {
-                    term: 1,
-                    data: vec![0, 255]
-                },
-            ]
-        );
-        assert_eq!((leader.commit_index, leader.last_applied), (0, 0));
-        assert_eq!(leader.role.next_index(), &HashMap::from([(1, 1), (2, 1)]));
-    }
-
-    // 리더가 물러나면 팔로워와 후보자는 제출을 거절하고, 재선출된 리더는 기존 로그와 적용 상태를 이어받아 피어별 다음 인덱스를 3으로 초기화한다.
-    #[test]
-    fn reelection_preserves_log_and_reinitializes_replication() {
-        let peers = HashMap::from([(1, mpsc::channel(1).0), (2, mpsc::channel(1).0)]);
-        let mut leader = Node::new(NODE_ID, InitialRole::Leader, peers).become_leader();
-        assert_eq!(leader.on_client_data(vec![10]), Ok(1));
-        assert_eq!(leader.on_client_data(vec![20]), Ok(2));
-        // 이전 임기에 2번까지 커밋하고 1번까지 적용한 상태를 재현한다.
-        leader.commit_index = 2;
-        leader.last_applied = 1;
-
-        let mut follower = leader.with_role(Follower::new());
-        assert_eq!(follower.on_client_data(vec![30]), Err(NotLeader));
-        let mut candidate = follower.start_election();
-        assert_eq!(candidate.on_client_data(vec![40]), Err(NotLeader));
-        let mut leader = candidate.become_leader();
-        assert_eq!(leader.role.next_index(), &HashMap::from([(1, 3), (2, 3)]));
-        assert_eq!(leader.on_client_data(vec![50]), Ok(3));
-        assert_eq!(
-            leader.log,
-            [
-                LogEntry {
-                    term: 0,
-                    data: vec![10]
-                },
-                LogEntry {
-                    term: 0,
-                    data: vec![20]
-                },
-                LogEntry {
-                    term: 1,
-                    data: vec![50]
-                },
-            ]
-        );
-        assert_eq!((leader.commit_index, leader.last_applied), (2, 1));
-    }
-
-    // 리더는 로그 위치를 돌려주고 50ms에 하트비트를 보내며, 강등 후에는 제출을 거절하고 클라이언트 채널이 닫혀도 피어 요청을 처리한다.
-    #[tokio::test(start_paused = true)]
-    async fn client_submissions_use_a_separate_channel_and_preserve_heartbeats() {
-        let (peer, mut from_node) = mpsc::channel(2);
-        let (to_node, inbox) = mpsc::channel(1);
-        let (client, clients) = mpsc::channel(2);
-        let node = new_node(NODE_ID, InitialRole::Leader, HashMap::from([(1, peer)]));
-        let start = Instant::now();
-        let task = tokio::spawn(node.run_node_with_clients(inbox, clients));
-        advance(Duration::from_millis(20)).await;
-        for index in 1..=2 {
-            let (reply_to, reply) = oneshot::channel();
-            client
-                .send(ClientRequest {
-                    data: vec![42],
-                    reply_to,
-                })
-                .await
-                .unwrap();
-            assert_eq!(reply.await.unwrap(), Ok(index));
-        }
-        assert_eq!(
-            from_node.recv().await,
-            Some(request(NODE_ID, 0, Request::Heartbeat))
-        );
-        assert_eq!(Instant::now() - start, EXPECTED_HEARTBEAT_INTERVAL);
-        to_node
-            .send(request(1, 2, Request::RequestVote))
-            .await
-            .unwrap();
-        assert_eq!(from_node.recv().await, Some(vote(NODE_ID, 0, 2, true)));
-        let (reply_to, reply) = oneshot::channel();
-        client
-            .send(ClientRequest {
-                data: vec![13],
-                reply_to,
-            })
-            .await
-            .unwrap();
-        assert_eq!(reply.await.unwrap(), Err(NotLeader));
-        drop(client);
-        to_node
-            .send(request(1, 2, Request::Heartbeat))
-            .await
-            .unwrap();
-        assert_eq!(
-            from_node.recv().await,
-            Some(heartbeat_response(NODE_ID, 2, true))
-        );
-        drop(to_node);
-        assert_eq!(task.await.unwrap().current_term(), 2);
     }
 
     // 팔로워는 지정한 ID와 임기 0으로 시작하고 첫 선거 마감은 생성 시점에서 150~300ms 뒤다.
@@ -605,13 +528,20 @@ mod tests {
         assert_follower_timer_resets(node).await;
     }
 
-    // 팔로워는 하트비트 응답을 포함한 모든 메시지에서 같거나 높은 임기에만 선거 마감을 갱신하고 높은 임기를 기억한다.
+    // 팔로워는 복제 응답을 포함해 모든 메시지에서 같거나 높은 임기에만 선거 마감을 갱신하고 높은 임기를 기억한다.
     #[tokio::test(start_paused = true)]
     async fn follower_refreshes_deadline_by_sender_term_for_every_message_kind() {
         for term in [1, 2, 3] {
             for message in [
-                request(1, term, Request::Heartbeat),
-                request(2, term, Request::Data(vec![42])),
+                heartbeat_request(1, term, 0),
+                request(2, term, Request::AppendEntries(empty_append())),
+                Message {
+                    from: 2,
+                    term,
+                    body: MessageBody::Response(Response::AppendEntries(
+                        empty_append().reply(term, true),
+                    )),
+                },
                 request(1, term, Request::RequestVote),
                 heartbeat_response(2, term, true),
                 heartbeat_response(1, term, false),
@@ -619,7 +549,7 @@ mod tests {
                 vote(1, term, 1, false),
             ] {
                 let node = follower_with_ids(&[1, 2]);
-                let (node, _) = node.on_message(request(1, 2, Request::Heartbeat));
+                let (node, _) = node.on_message(heartbeat_request(1, 2, 0));
                 let deadline = node.deadline();
                 sleep_until(deadline - Duration::from_millis(1)).await;
                 let (node, _) = node.on_message(message);
@@ -637,22 +567,25 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn every_role_replies_to_heartbeats_with_its_current_term() {
         for (term, expected_term, success) in [(0, 1, false), (1, 1, true), (2, 2, true)] {
-            let (follower, _) =
-                follower_with_ids(&[1]).on_message(request(1, 1, Request::Data(vec![])));
+            let (follower, _) = follower_with_ids(&[1]).on_message(request(
+                1,
+                1,
+                Request::AppendEntries(empty_append()),
+            ));
             let (candidate, _) = follower_with_ids(&[1]).on_timeout();
             let (winner, _) = follower_with_ids(&[1]).on_timeout();
             let (leader, _) = winner.on_message(vote(1, 0, 1, true));
 
             for node in [follower, candidate, leader] {
-                let (node, reply) = node.on_message(request(1, term, Request::Heartbeat));
+                let (node, reply) = node.on_message(heartbeat_request(1, term, 0));
                 assert_eq!(node.current_term(), expected_term);
                 assert_eq!(
                     reply,
-                    Some(Outgoing::reply(
+                    [Outgoing::send_to(
                         1,
                         heartbeat_response(NODE_ID, expected_term, success),
                         WhenFull::Wait
-                    ))
+                    )]
                 );
             }
         }
@@ -673,11 +606,11 @@ mod tests {
             let (mut node, reply) = node.on_message(request(1, term, Request::RequestVote));
             assert_eq!(
                 reply,
-                Some(Outgoing::reply(
+                [Outgoing::send_to(
                     1,
                     vote(NODE_ID, before, term, true),
                     WhenFull::Wait
-                ))
+                )]
             );
             assert_eq!(node.current_term(), term);
             for older_or_equal in [term - 1, term] {
@@ -686,11 +619,11 @@ mod tests {
                 node = next;
                 assert_eq!(
                     reply,
-                    Some(Outgoing::reply(
+                    [Outgoing::send_to(
                         1,
                         vote(NODE_ID, term, older_or_equal, false),
                         WhenFull::Wait
-                    ))
+                    )]
                 );
             }
             assert_follower_timer_resets(node).await;
@@ -708,12 +641,12 @@ mod tests {
         assert!(candidate.record_vote(2, 4));
     }
 
-    // 역할이 유지되는 메시지 처리와 재선거는 기존 박스를 재사용하고, 리더의 주기적 하트비트는 가득 찬 채널을 건너뛴다.
+    // 역할이 유지되면 기존 박스를 재사용하고, 첫 주기에는 각 피어에게 커밋 위치 0의 하트비트를 건너뛰기 정책으로 보낸다.
     #[tokio::test(start_paused = true)]
     async fn unchanged_roles_reuse_the_box() {
         let follower = follower_with_ids(&[1, 2, 4]);
         let address = std::ptr::from_ref(&*follower);
-        let (follower, _) = follower.on_message(request(1, 3, Request::Heartbeat));
+        let (follower, _) = follower.on_message(heartbeat_request(1, 3, 0));
         assert!(std::ptr::addr_eq(address, &*follower));
 
         let (candidate, _) = follower.on_timeout();
@@ -722,19 +655,13 @@ mod tests {
         assert!(std::ptr::addr_eq(address, &*candidate));
         let term = candidate.current_term();
         let (candidate, outgoing) = candidate.on_message(vote(1, term - 1, term, true));
-        assert_eq!(outgoing, None);
+        assert!(outgoing.is_empty());
         assert!(std::ptr::addr_eq(address, &*candidate));
         let (leader, _) = candidate.on_message(vote(2, term - 1, term, true));
         let address = std::ptr::from_ref(&*leader);
         let (leader, heartbeat) = leader.on_timeout();
         assert!(std::ptr::addr_eq(address, &*leader));
-        assert_eq!(
-            heartbeat,
-            Some(Outgoing::broadcast(
-                request(NODE_ID, term, Request::Heartbeat),
-                WhenFull::Skip
-            ))
-        );
+        assert_zero_commit_heartbeats(&*leader, &heartbeat, WhenFull::Skip);
     }
 
     // 후보자는 선거마다 채널 공간을 기다리는 투표 요청을 보내고, 자기 표와 이번 선거에서 받은 서로 다른 멤버의 표로 과반수를 판단한다.
@@ -743,21 +670,21 @@ mod tests {
         let (node, ballot) = follower_with_ids(&[1, 2, 4]).on_timeout();
         assert_eq!(
             ballot,
-            Some(Outgoing::broadcast(
+            [Outgoing::broadcast(
                 request(NODE_ID, 1, Request::RequestVote),
                 WhenFull::Wait
-            ))
+            )]
         );
         let (node, outgoing) = node.on_message(vote(1, 0, 1, true));
-        assert_eq!(outgoing, None);
+        assert!(outgoing.is_empty());
         sleep_until(node.deadline()).await;
         let (mut node, ballot) = node.on_timeout();
         assert_eq!(
             ballot,
-            Some(Outgoing::broadcast(
+            [Outgoing::broadcast(
                 request(NODE_ID, 2, Request::RequestVote),
                 WhenFull::Wait
-            ))
+            )]
         );
         let deadline = node.deadline();
         assert_election_interval(deadline);
@@ -768,7 +695,7 @@ mod tests {
             vote(2, 1, 2, true),
         ] {
             let (next, outgoing) = node.on_message(message);
-            assert_eq!(outgoing, None);
+            assert!(outgoing.is_empty());
             node = next;
         }
         assert_eq!(node.deadline(), deadline);
@@ -784,15 +711,15 @@ mod tests {
         let (node, reply) = node.on_message(request(1, 1, Request::RequestVote));
         assert_eq!(
             reply,
-            Some(Outgoing::reply(
+            [Outgoing::send_to(
                 1,
                 vote(NODE_ID, 1, 1, false),
                 WhenFull::Wait
-            ))
+            )]
         );
         assert_eq!(node.deadline(), deadline);
         let (node, outgoing) = node.on_message(vote(1, 1, 1, false));
-        assert_eq!(outgoing, None);
+        assert!(outgoing.is_empty());
         assert_eq!(node.deadline(), deadline);
         assert_wins_with_vote(node, 1);
     }
@@ -801,16 +728,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn candidate_steps_down_on_current_leader_or_higher_reply() {
         for message in [
-            request(1, 1, Request::Heartbeat),
-            request(1, 2, Request::Heartbeat),
-            request(2, 1, Request::Data(vec![1])),
+            heartbeat_request(1, 1, 0),
+            heartbeat_request(1, 2, 0),
+            request(2, 1, Request::AppendEntries(empty_append())),
             vote(1, 5, 1, false),
             heartbeat_response(1, 5, false),
         ] {
             let (node, _) = follower_with_ids(&[1, 2]).on_timeout();
             let deadline = node.deadline();
             sleep_until(deadline - Duration::from_millis(1)).await;
-            let (node, _) = node.on_message(request(1, 0, Request::Heartbeat));
+            let (node, _) = node.on_message(heartbeat_request(1, 0, 0));
             assert_eq!(node.deadline(), deadline);
             let term = message.term;
             let (node, _) = node.on_message(message);
@@ -820,19 +747,21 @@ mod tests {
         }
     }
 
-    // 단일 노드는 자기 표로 당선되어 첫 하트비트에 대기 정책을 지정하고 다음 송신을 50ms 뒤로 예약한다.
+    // 단일 노드는 자기 표로 당선되고 송신할 피어가 없어도 매 만료 시 다음 하트비트 마감을 50ms 뒤로 갱신한다.
     #[tokio::test(start_paused = true)]
     async fn single_node_wins_with_its_own_vote() {
         let node = follower_with_ids(&[NODE_ID]);
         assert!(node.peers().is_empty());
-        let (node, heartbeat) = node.on_timeout();
+        let (node, outgoing) = node.on_timeout();
+        assert_eq!(node.current_term(), 1);
+        assert!(outgoing.is_empty());
         assert_eq!(
-            heartbeat,
-            Some(Outgoing::broadcast(
-                request(NODE_ID, 1, Request::Heartbeat),
-                WhenFull::Wait
-            ))
+            node.deadline(),
+            Instant::now() + EXPECTED_HEARTBEAT_INTERVAL
         );
+        sleep_until(node.deadline()).await;
+        let (node, outgoing) = node.on_timeout();
+        assert!(outgoing.is_empty());
         assert_eq!(
             node.deadline(),
             Instant::now() + EXPECTED_HEARTBEAT_INTERVAL
@@ -877,7 +806,7 @@ mod tests {
         let node = follower(HashMap::from([(1, peer)]));
         sleep_until(node.deadline()).await;
         let (sender, inbox) = mpsc::channel(1);
-        sender.try_send(request(1, 0, Request::Heartbeat)).unwrap();
+        sender.try_send(heartbeat_request(1, 0, 0)).unwrap();
         let task = tokio::spawn(node.run_node(inbox));
         assert_eq!(
             peer_inbox.recv().await,
@@ -894,13 +823,13 @@ mod tests {
         let (mut leader, _) = candidate.on_message(vote(1, 0, 1, true));
         for term in [0, 1] {
             sleep_until(leader.deadline() - Duration::from_millis(1)).await;
-            (leader, _) = leader.on_message(request(1, term, Request::Heartbeat));
+            (leader, _) = leader.on_message(heartbeat_request(1, term, 0));
             assert_eq!(
                 leader.deadline(),
                 Instant::now() + EXPECTED_HEARTBEAT_INTERVAL
             );
         }
-        let (follower, _) = leader.on_message(request(1, 2, Request::Heartbeat));
+        let (follower, _) = leader.on_message(heartbeat_request(1, 2, 0));
         assert_election_interval(follower.deadline());
         assert_follower_timer_resets(follower).await;
     }
@@ -917,13 +846,14 @@ mod tests {
             InitialRole::Follower,
             HashMap::from([(NODE_ID, to_leader)]),
         );
-        let (follower, _) = follower.on_message(request(NODE_ID, 2, Request::Data(vec![])));
+        let (follower, _) =
+            follower.on_message(request(NODE_ID, 2, Request::AppendEntries(empty_append())));
         let follower_task = tokio::spawn(follower.run_node(follower_inbox));
         let leader_task = tokio::spawn(leader.run_node(leader_inbox));
 
         let window = EXPECTED_HEARTBEAT_INTERVAL + Duration::from_millis(1);
         let heartbeat = timeout(window, from_leader.recv()).await.unwrap().unwrap();
-        assert_eq!(heartbeat, request(NODE_ID, 0, Request::Heartbeat));
+        assert_eq!(heartbeat, heartbeat_request(NODE_ID, 0, 0));
         to_follower.send(heartbeat).await.unwrap();
         assert!(timeout(window, from_leader.recv()).await.is_err());
 
@@ -980,14 +910,14 @@ mod tests {
         assert_eq!(Instant::now() - start, Duration::from_millis(60));
         assert_eq!(
             peer_inbox.recv().await,
-            Some(request(NODE_ID, 0, Request::Heartbeat))
+            Some(heartbeat_request(NODE_ID, 0, 0))
         );
         assert_eq!(Instant::now() - start, Duration::from_millis(90));
         advance(Duration::from_millis(20)).await;
         sender.send(heartbeat_response(1, 0, true)).await.unwrap();
         assert_eq!(
             peer_inbox.recv().await,
-            Some(request(NODE_ID, 0, Request::Heartbeat))
+            Some(heartbeat_request(NODE_ID, 0, 0))
         );
         assert_eq!(Instant::now() - start, Duration::from_millis(140));
         sender.send(vote(1, 7, 0, false)).await.unwrap();
@@ -1009,7 +939,7 @@ mod tests {
         let (blocked, mut blocked_inbox) = mpsc::channel(1);
         let (closed, closed_inbox) = mpsc::channel(1);
         drop(closed_inbox);
-        let filler = request(1, 0, Request::Data(vec![]));
+        let filler = request(1, 0, Request::RequestVote);
         blocked.try_send(filler.clone()).unwrap();
         let node = new_node(
             NODE_ID,
@@ -1019,7 +949,7 @@ mod tests {
         let (sender, inbox) = mpsc::channel(1);
         let start = Instant::now();
         let task = tokio::spawn(node.run_node(inbox));
-        let heartbeat = request(NODE_ID, 0, Request::Heartbeat);
+        let heartbeat = heartbeat_request(NODE_ID, 0, 0);
         for period in 1..=4 {
             assert_eq!(ready_inbox.recv().await, Some(heartbeat.clone()));
             assert_eq!(Instant::now() - start, EXPECTED_HEARTBEAT_INTERVAL * period);
@@ -1046,14 +976,14 @@ mod tests {
     async fn election_heartbeat_waits_for_a_full_peer() {
         let (ready, mut ready_inbox) = mpsc::channel(1);
         let (blocked, mut blocked_inbox) = mpsc::channel(1);
-        let filler = request(1, 0, Request::Data(vec![]));
+        let filler = request(1, 0, Request::RequestVote);
         blocked.try_send(filler.clone()).unwrap();
         let (candidate, _) = follower(HashMap::from([(1, ready), (2, blocked)])).on_timeout();
         let (sender, inbox) = mpsc::channel(1);
         let task = tokio::spawn(candidate.run_node(inbox));
         sender.send(vote(1, 0, 1, true)).await.unwrap();
 
-        let heartbeat = request(NODE_ID, 1, Request::Heartbeat);
+        let heartbeat = heartbeat_request(NODE_ID, 1, 0);
         assert_eq!(ready_inbox.recv().await, Some(heartbeat.clone()));
         let elected_at = Instant::now();
         advance(Duration::from_millis(20)).await;
@@ -1071,7 +1001,7 @@ mod tests {
         let (blocked, mut blocked_inbox) = mpsc::channel(1);
         let (closed, closed_inbox) = mpsc::channel(1);
         drop(closed_inbox);
-        let filler = request(1, 0, Request::Heartbeat);
+        let filler = heartbeat_request(1, 0, 0);
         blocked.try_send(filler.clone()).unwrap();
         let node = follower(HashMap::from([(1, ready), (2, blocked), (4, closed)]));
         let (sender, inbox) = mpsc::channel(1);
@@ -1106,7 +1036,7 @@ mod tests {
         let (sender, inbox) = mpsc::channel(1);
         let (ready, mut ready_inbox) = mpsc::channel(1);
         let (full, mut full_inbox) = mpsc::channel(1);
-        let filler = request(1, 0, Request::Heartbeat);
+        let filler = heartbeat_request(1, 0, 0);
         full.try_send(filler.clone()).unwrap();
         let node = follower(HashMap::from([(1, ready), (2, full)]));
         let task = tokio::spawn(node.run_node(inbox));
@@ -1162,7 +1092,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(heartbeat, request(1, 1, Request::Heartbeat));
+            assert_eq!(heartbeat, heartbeat_request(1, 1, 0));
             assert_eq!(
                 Instant::now() - election,
                 EXPECTED_HEARTBEAT_INTERVAL * period
