@@ -1,23 +1,25 @@
 use crate::message::{AppendEntries, AppendEntriesReply, MessageBody, NodeId, Request};
-use crate::{ClientRequest, Command, Leader, LogEntry, Node, Outgoing, WhenFull};
+use crate::{Action, ClientRequest, Command, Leader, LogEntry, Node, Outgoing, WhenFull};
 use tokio::time::Instant;
 
 #[cfg(test)]
 mod tests;
 
 impl Node<Leader> {
-    pub(super) fn submit(&mut self, request: ClientRequest) -> Vec<Outgoing> {
+    pub(super) fn submit(&mut self, request: ClientRequest) -> Vec<Action> {
         self.log.push(LogEntry {
             term: self.current_term,
             command: request.command,
         });
         self.role.pending.insert(self.log.len(), request.reply_to);
         // 단일 노드는 자신의 로그만으로 과반수를 충족한다.
-        self.advance_commit();
+        if self.peers.is_empty() {
+            return self.advance_commit();
+        }
         self.replicate_to_all()
     }
 
-    fn append_to(&self, peer: NodeId, when_full: WhenFull) -> Outgoing {
+    fn append_to(&self, peer: NodeId, when_full: WhenFull) -> Action {
         let prev = self.role.next_index()[&peer] - 1;
         let append = AppendEntries {
             prev_log_index: prev,
@@ -26,10 +28,10 @@ impl Node<Leader> {
             leader_commit: self.commit_index,
         };
         let message = self.message(MessageBody::Request(Request::AppendEntries(append)));
-        Outgoing::send_to(peer, message, when_full)
+        Action::SendPeer(Outgoing::send_to(peer, message, when_full))
     }
 
-    fn replicate_to_all(&mut self) -> Vec<Outgoing> {
+    fn replicate_to_all(&mut self) -> Vec<Action> {
         if !self.peers.is_empty() {
             self.role.record_send(Instant::now());
         }
@@ -39,7 +41,7 @@ impl Node<Leader> {
             .collect()
     }
 
-    pub(super) fn retry_replication(&self) -> Vec<Outgoing> {
+    pub(super) fn retry_replication(&self) -> Vec<Action> {
         self.peers
             .keys()
             .copied()
@@ -52,7 +54,7 @@ impl Node<Leader> {
         &mut self,
         peer: NodeId,
         reply: AppendEntriesReply,
-    ) -> Vec<Outgoing> {
+    ) -> Vec<Action> {
         if reply.request_term != self.current_term
             || !self.peers.contains_key(&peer)
             || reply.prev_log_index > reply.last_log_index
@@ -68,26 +70,28 @@ impl Node<Leader> {
             return Vec::new();
         }
         self.role.acknowledge(peer, reply.last_log_index);
-        if self.advance_commit() {
-            return self.replicate_to_all();
-        }
-        Vec::new()
+        self.advance_commit()
     }
 
-    fn advance_commit(&mut self) -> bool {
+    fn advance_commit(&mut self) -> Vec<Action> {
         let index = self.role.majority_index(self.log.len());
         if index <= self.commit_index || self.log[index - 1].term != self.current_term {
-            return false;
+            return Vec::new();
         }
         let newly_committed = self.commit_index + 1..=index;
         self.commit_index = index;
         self.apply_committed();
+        let mut actions = Vec::new();
         for index in newly_committed {
-            if let Some(reply) = self.role.pending.remove(&index) {
-                let _ = reply.send(Ok(index));
+            if let Some(reply_to) = self.role.pending.remove(&index) {
+                actions.push(Action::ReplyClient {
+                    reply_to,
+                    result: Ok(index),
+                });
             }
         }
-        true
+        actions.extend(self.replicate_to_all());
+        actions
     }
 }
 

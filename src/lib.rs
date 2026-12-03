@@ -63,6 +63,16 @@ pub struct ClientRequest {
     pub reply_to: oneshot::Sender<Result<usize, ClientError>>,
 }
 
+/// 이벤트를 처리한 뒤 실행 루프에 맡길 송신 동작.
+#[derive(Debug)]
+pub enum Action {
+    SendPeer(Outgoing),
+    ReplyClient {
+        reply_to: oneshot::Sender<Result<usize, ClientError>>,
+        result: Result<usize, ClientError>,
+    },
+}
+
 enum Input {
     Peer(Message),
     Client(ClientRequest),
@@ -143,7 +153,7 @@ impl<R> Node<R> {
         }
     }
 
-    fn observe_term(&mut self, message: &Message) -> (Ordering, Vec<Outgoing>) {
+    fn observe_term(&mut self, message: &Message) -> (Ordering, Vec<Action>) {
         let previous_term = self.current_term;
         let order = message.term.cmp(&previous_term);
         self.current_term = previous_term.max(message.term);
@@ -177,7 +187,7 @@ impl<R> Node<R> {
             },
             WhenFull::Wait,
         );
-        (order, vec![reply])
+        (order, vec![Action::SendPeer(reply)])
     }
 
     fn new_ballot(&mut self) -> Candidate
@@ -203,7 +213,7 @@ impl<R> Node<R> {
 }
 
 pub type Active = Box<dyn ActiveNode>;
-pub type Step = (Active, Vec<Outgoing>);
+pub type Step = (Active, Vec<Action>);
 
 /// 역할이 바뀌어도 같은 방식으로 조회하는 노드 정보.
 pub trait NodeInfo {
@@ -232,18 +242,22 @@ impl<R> NodeInfo for Node<R> {
     }
 }
 
-/// 실행 루프에 다음 상태와 송신할 메시지를 반환한다.
+/// 역할별 이벤트를 처리하고 피어 송신과 클라이언트 응답을 실행 루프에 반환한다.
 pub trait ActiveNode: NodeInfo + Send {
     fn deadline(&self) -> Instant;
     fn on_message(self: Box<Self>, message: Message) -> Step;
     fn on_timeout(self: Box<Self>) -> Step;
 
-    fn on_client_request(&mut self, request: ClientRequest) -> Vec<Outgoing> {
-        let _ = request.reply_to.send(Err(ClientError::NotLeader));
-        Vec::new()
+    fn on_client_request(&mut self, request: ClientRequest) -> Vec<Action> {
+        vec![Action::ReplyClient {
+            reply_to: request.reply_to,
+            result: Err(ClientError::NotLeader),
+        }]
     }
 
-    fn on_stop(&mut self) {}
+    fn on_stop(&mut self) -> Vec<Action> {
+        Vec::new()
+    }
 }
 
 impl ActiveNode for Node<Follower> {
@@ -270,7 +284,8 @@ impl Node<Candidate> {
             return (*self).win_election();
         }
         let request = self.message(MessageBody::Request(Request::RequestVote));
-        (self, vec![Outgoing::broadcast(request, WhenFull::Wait)])
+        let outgoing = Outgoing::broadcast(request, WhenFull::Wait);
+        (self, vec![Action::SendPeer(outgoing)])
     }
 
     fn win_election(self) -> Step {
@@ -315,7 +330,7 @@ impl ActiveNode for Node<Candidate> {
 }
 
 impl Node<Leader> {
-    fn heartbeats(&mut self, when_full: WhenFull) -> Vec<Outgoing> {
+    fn heartbeats(&mut self, when_full: WhenFull) -> Vec<Action> {
         self.role.record_send(Instant::now());
         self.peers
             .keys()
@@ -323,7 +338,7 @@ impl Node<Leader> {
                 let leader_commit = self.commit_index.min(self.role.match_index(peer));
                 let message =
                     self.message(MessageBody::Request(Request::Heartbeat { leader_commit }));
-                Outgoing::send_to(peer, message, when_full)
+                Action::SendPeer(Outgoing::send_to(peer, message, when_full))
             })
             .collect()
     }
@@ -335,9 +350,10 @@ impl ActiveNode for Node<Leader> {
     }
 
     fn on_message(mut self: Box<Self>, message: Message) -> Step {
-        let (order, reply) = self.observe_term(&message);
+        let (order, mut actions) = self.observe_term(&message);
         if order.is_gt() {
-            return (Box::new((*self).with_role(Follower::new())), reply);
+            actions.extend(self.role.take_pending_replies());
+            return (Box::new((*self).with_role(Follower::new())), actions);
         }
         if order.is_eq()
             && let MessageBody::Response(Response::AppendEntries(response)) = message.body
@@ -345,10 +361,10 @@ impl ActiveNode for Node<Leader> {
             let outgoing = self.handle_append_reply(message.from, response);
             return (self, outgoing);
         }
-        if !reply.is_empty() {
+        if !actions.is_empty() {
             self.role.record_send(Instant::now());
         }
-        (self, reply)
+        (self, actions)
     }
 
     fn on_timeout(mut self: Box<Self>) -> Step {
@@ -357,12 +373,12 @@ impl ActiveNode for Node<Leader> {
         (self, outgoing)
     }
 
-    fn on_client_request(&mut self, request: ClientRequest) -> Vec<Outgoing> {
+    fn on_client_request(&mut self, request: ClientRequest) -> Vec<Action> {
         self.submit(request)
     }
 
-    fn on_stop(&mut self) {
-        self.role.fail_pending();
+    fn on_stop(&mut self) -> Vec<Action> {
+        self.role.take_pending_replies()
     }
 }
 
@@ -401,27 +417,25 @@ impl dyn ActiveNode {
     ) -> Active {
         let mut outbox = Outbox::default();
         loop {
-            let (next, outgoing) = tokio::select! {
+            let (next, actions) = tokio::select! {
                 biased;
                 () = sleep_until(self.deadline()) => self.on_timeout(),
                 Some(()) = outbox.finish_next() => continue,
                 input = Input::recv(&mut inbox, clients.as_mut()) => match input {
                     Some(Input::Peer(message)) => self.on_message(message),
                     Some(Input::Client(request)) => {
-                        let outgoing = self.on_client_request(request);
-                        (self, outgoing)
+                        let actions = self.on_client_request(request);
+                        (self, actions)
                     }
-                    None => {
-                        self.on_stop();
-                        return self;
-                    }
+                    None => break,
                 }
             };
             self = next;
-            for message in outgoing {
-                outbox.schedule(message, self.peers());
-            }
+            outbox.dispatch(actions, self.peers());
         }
+        let actions = self.on_stop();
+        outbox.dispatch(actions, self.peers());
+        self
     }
 }
 
@@ -483,11 +497,24 @@ mod tests {
         follower(ids.iter().map(|&id| (id, mpsc::channel(1).0)).collect())
     }
 
+    pub(super) fn expect_peer_sends(actions: Vec<Action>) -> Vec<Outgoing> {
+        actions
+            .into_iter()
+            .map(|action| match action {
+                Action::SendPeer(outgoing) => outgoing,
+                Action::ReplyClient { .. } => {
+                    panic!("피어 송신만 기대했으나 클라이언트 응답이 있습니다")
+                }
+            })
+            .collect()
+    }
+
     fn assert_zero_commit_heartbeats(
         node: &dyn ActiveNode,
-        outgoing: &[Outgoing],
+        actions: Vec<Action>,
         when_full: WhenFull,
     ) {
+        let outgoing = expect_peer_sends(actions);
         assert_eq!(outgoing.len(), node.peers().len());
         for &peer in node.peers().keys() {
             let message = heartbeat_request(node.id(), node.current_term(), 0);
@@ -498,7 +525,7 @@ mod tests {
     fn assert_wins_with_vote(node: Active, voter: NodeId) {
         let term = node.current_term();
         let (leader, outgoing) = node.on_message(vote(voter, term - 1, term, true));
-        assert_zero_commit_heartbeats(&*leader, &outgoing, WhenFull::Wait);
+        assert_zero_commit_heartbeats(&*leader, outgoing, WhenFull::Wait);
         assert_eq!(
             leader.deadline(),
             Instant::now() + EXPECTED_HEARTBEAT_INTERVAL
@@ -580,7 +607,7 @@ mod tests {
                 let (node, reply) = node.on_message(heartbeat_request(1, term, 0));
                 assert_eq!(node.current_term(), expected_term);
                 assert_eq!(
-                    reply,
+                    expect_peer_sends(reply),
                     [Outgoing::send_to(
                         1,
                         heartbeat_response(NODE_ID, expected_term, success),
@@ -605,7 +632,7 @@ mod tests {
             let term = before + 2;
             let (mut node, reply) = node.on_message(request(1, term, Request::RequestVote));
             assert_eq!(
-                reply,
+                expect_peer_sends(reply),
                 [Outgoing::send_to(
                     1,
                     vote(NODE_ID, before, term, true),
@@ -618,7 +645,7 @@ mod tests {
                     node.on_message(request(1, older_or_equal, Request::RequestVote));
                 node = next;
                 assert_eq!(
-                    reply,
+                    expect_peer_sends(reply),
                     [Outgoing::send_to(
                         1,
                         vote(NODE_ID, term, older_or_equal, false),
@@ -661,7 +688,7 @@ mod tests {
         let address = std::ptr::from_ref(&*leader);
         let (leader, heartbeat) = leader.on_timeout();
         assert!(std::ptr::addr_eq(address, &*leader));
-        assert_zero_commit_heartbeats(&*leader, &heartbeat, WhenFull::Skip);
+        assert_zero_commit_heartbeats(&*leader, heartbeat, WhenFull::Skip);
     }
 
     // 후보자는 선거마다 채널 공간을 기다리는 투표 요청을 보내고, 자기 표와 이번 선거에서 받은 서로 다른 멤버의 표로 과반수를 판단한다.
@@ -669,7 +696,7 @@ mod tests {
     async fn candidate_restarts_election_and_counts_distinct_votes_for_this_term() {
         let (node, ballot) = follower_with_ids(&[1, 2, 4]).on_timeout();
         assert_eq!(
-            ballot,
+            expect_peer_sends(ballot),
             [Outgoing::broadcast(
                 request(NODE_ID, 1, Request::RequestVote),
                 WhenFull::Wait
@@ -680,7 +707,7 @@ mod tests {
         sleep_until(node.deadline()).await;
         let (mut node, ballot) = node.on_timeout();
         assert_eq!(
-            ballot,
+            expect_peer_sends(ballot),
             [Outgoing::broadcast(
                 request(NODE_ID, 2, Request::RequestVote),
                 WhenFull::Wait
@@ -710,7 +737,7 @@ mod tests {
         sleep_until(deadline - Duration::from_millis(1)).await;
         let (node, reply) = node.on_message(request(1, 1, Request::RequestVote));
         assert_eq!(
-            reply,
+            expect_peer_sends(reply),
             [Outgoing::send_to(
                 1,
                 vote(NODE_ID, 1, 1, false),

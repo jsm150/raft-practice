@@ -1,5 +1,5 @@
-use crate::ClientError;
 use crate::message::NodeId;
+use crate::{Action, ClientError};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -124,10 +124,14 @@ impl Leader {
         *indices.select_nth_unstable(position).1
     }
 
-    pub(super) fn fail_pending(&mut self) {
-        for (_, reply) in self.pending.drain() {
-            let _ = reply.send(Err(ClientError::OutcomeUnknown));
-        }
+    pub(super) fn take_pending_replies(&mut self) -> Vec<Action> {
+        self.pending
+            .drain()
+            .map(|(_, reply_to)| Action::ReplyClient {
+                reply_to,
+                result: Err(ClientError::OutcomeUnknown),
+            })
+            .collect()
     }
 
     pub fn heartbeat_deadline(&self) -> Instant {
@@ -141,6 +145,9 @@ impl Leader {
 
 impl Drop for Leader {
     fn drop(&mut self) {
-        self.fail_pending();
+        // 태스크가 강제로 취소되면 실행 루프를 거칠 수 없으므로 남은 요청에 직접 응답한다.
+        for (_, reply_to) in self.pending.drain() {
+            let _ = reply_to.send(Err(ClientError::OutcomeUnknown));
+        }
     }
 }

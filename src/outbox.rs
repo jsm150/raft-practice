@@ -1,5 +1,5 @@
 use crate::message::{Message, NodeId};
-use crate::{Outgoing, WhenFull};
+use crate::{Action, Outgoing, WhenFull};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashMap;
@@ -11,7 +11,22 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
-    pub(super) fn schedule(
+    pub(super) fn dispatch(
+        &mut self,
+        actions: Vec<Action>,
+        peers: &HashMap<NodeId, mpsc::Sender<Message>>,
+    ) {
+        for action in actions {
+            match action {
+                Action::SendPeer(outgoing) => self.schedule_peer(outgoing, peers),
+                Action::ReplyClient { reply_to, result } => {
+                    let _ = reply_to.send(result);
+                }
+            }
+        }
+    }
+
+    fn schedule_peer(
         &mut self,
         outgoing: Outgoing,
         peers: &HashMap<NodeId, mpsc::Sender<Message>>,

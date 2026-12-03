@@ -1,6 +1,7 @@
 use super::*;
 use crate::message::{Message, Response};
-use crate::{ActiveNode, ClientError, Follower, InitialRole, NodeInfo, new_node};
+use crate::tests::expect_peer_sends;
+use crate::{ActiveNode, ClientError, Follower, InitialRole, NodeInfo, Outbox, new_node};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -33,11 +34,27 @@ fn leader(peers: &[NodeId]) -> Node<Leader> {
         .become_leader()
 }
 
-fn append_for(messages: &[Outgoing], peer: NodeId) -> &AppendEntries {
-    messages
+fn expect_client_reply(
+    actions: Vec<Action>,
+    mut receiver: oneshot::Receiver<Result<usize, ClientError>>,
+    expected: Result<usize, ClientError>,
+) {
+    assert!(
+        matches!(actions.as_slice(), [Action::ReplyClient { result, .. }] if *result == expected)
+    );
+    assert_eq!(
+        receiver.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    );
+    Outbox::default().dispatch(actions, &HashMap::new());
+    assert_eq!(receiver.try_recv(), Ok(expected));
+}
+
+fn append_for(actions: &[Action], peer: NodeId) -> &AppendEntries {
+    actions
         .iter()
         .find_map(|out| match out {
-            Outgoing::Unicast {
+            Action::SendPeer(Outgoing::Unicast {
                 to,
                 message:
                     Message {
@@ -45,7 +62,7 @@ fn append_for(messages: &[Outgoing], peer: NodeId) -> &AppendEntries {
                         ..
                     },
                 ..
-            } if *to == peer => Some(append),
+            }) if *to == peer => Some(append),
             _ => None,
         })
         .expect("피어의 복제 요청")
@@ -154,7 +171,7 @@ async fn client_completes_after_majority_without_waiting_for_commit_notification
     assert_eq!(task.await.unwrap().applied_value("색"), Some("파랑"));
 }
 
-// 짝수 클러스터에서 중복·비멤버·이전 임기 응답으로 과반수를 채울 수 없고, 서로 다른 과반수가 복제하면 두 Put을 로그 순서대로 적용한다.
+// 짝수 클러스터에서 유효한 과반수가 복제하면 두 Put을 순서대로 적용하고, 반환한 응답 동작을 실행할 때 각 클라이언트가 인덱스를 받는다.
 #[test]
 fn per_peer_suffixes_and_distinct_majority_apply_overwrites_in_order() {
     let mut node = leader(&[ME, 1, 2, 3]);
@@ -192,14 +209,28 @@ fn per_peer_suffixes_and_distinct_majority_apply_overwrites_in_order() {
     );
     assert_eq!(r1.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     assert_eq!(r2.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-    let notices = node.handle_append_reply(2, c.reply(term, true));
-    assert_eq!(notices.len(), 3);
+    let actions = node.handle_append_reply(2, c.reply(term, true));
+    assert_eq!(actions.len(), 5);
+    assert!(matches!(
+        actions.as_slice(),
+        [
+            Action::ReplyClient { result: Ok(1), .. },
+            Action::ReplyClient { result: Ok(2), .. },
+            ..
+        ]
+    ));
+    for peer in [1, 2, 3] {
+        assert_eq!(append_for(&actions, peer).leader_commit, 2);
+    }
+    assert_eq!(append_for(&actions, 3).entries, node.log);
     assert_eq!((node.commit_index, node.last_applied), (2, 2));
     assert_eq!(node.applied_value("색"), Some("초록"));
+    assert_eq!(r1.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    assert_eq!(r2.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    Outbox::default().dispatch(actions, node.peers());
     assert_eq!((r1.try_recv(), r2.try_recv()), (Ok(Ok(1)), Ok(Ok(2))));
     assert!(node.handle_append_reply(1, first_ack).is_empty());
     assert_eq!(node.role.next_index()[&1], 3);
-    assert_eq!(append_for(&notices, 3).entries, node.log);
 }
 
 // 커밋 직후의 통지가 유실돼도 복제를 마친 피어에는 하트비트로 커밋 위치를 다시 알리고, 뒤처진 피어에만 로그를 재전송한다.
@@ -218,18 +249,21 @@ async fn timeouts_repeat_commit_in_heartbeats_and_retry_only_missing_entries() {
     assert_eq!(append_for(&retries, 1), append_for(&sends, 1));
     assert_eq!(result.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     let (mut node, notices) = node.on_message(ack(append_for(&retries, 1)));
-    assert_eq!(result.try_recv(), Ok(Ok(1)));
     let notice = append_for(&notices, 1);
     assert!(notice.entries.is_empty());
     assert_eq!(notice.leader_commit, 1);
+    let missing_entries = append_for(&notices, 2).clone();
+    Outbox::default().dispatch(notices, node.peers());
+    assert_eq!(result.try_recv(), Ok(Ok(1)));
     for _ in 0..2 {
         tokio::time::sleep_until(node.deadline()).await;
         let (next, outgoing) = node.on_timeout();
         node = next;
         assert_eq!(outgoing.len(), 3);
-        assert!(outgoing.contains(&periodic_heartbeat(1, term, 1)));
-        assert!(outgoing.contains(&periodic_heartbeat(2, term, 0)));
-        assert_eq!(append_for(&outgoing, 2), append_for(&notices, 2));
+        assert_eq!(append_for(&outgoing, 2), &missing_entries);
+        let messages = expect_peer_sends(outgoing);
+        assert!(messages.contains(&periodic_heartbeat(1, term, 1)));
+        assert!(messages.contains(&periodic_heartbeat(2, term, 0)));
     }
 }
 
@@ -247,19 +281,20 @@ fn heartbeat_commit_is_bounded_by_leader_commit_and_each_peers_match_index() {
     let tenth = node.submit(client("열").0);
     node.handle_append_reply(2, append_for(&tenth, 2).reply(term, true));
     assert_eq!(node.commit_index, 8);
-    let heartbeats = node.heartbeats(WhenFull::Skip);
+    let heartbeats = expect_peer_sends(node.heartbeats(WhenFull::Skip));
     assert!(heartbeats.contains(&periodic_heartbeat(2, term, 8)));
     assert!(heartbeats.contains(&periodic_heartbeat(3, term, 0)));
 
     node.handle_append_reply(3, append_for(&tenth, 3).reply(term, true));
     assert_eq!(node.commit_index, 10);
     let (_, outgoing) = Box::new(node).on_timeout();
-    assert!(outgoing.contains(&periodic_heartbeat(1, term, 8)));
-    assert!(outgoing.contains(&periodic_heartbeat(2, term, 10)));
-    assert!(outgoing.contains(&periodic_heartbeat(3, term, 10)));
     let retry = append_for(&outgoing, 1);
     assert_eq!(retry.prev_log_index, 8);
     assert_eq!(retry.entries.len(), 2);
+    let messages = expect_peer_sends(outgoing);
+    assert!(messages.contains(&periodic_heartbeat(1, term, 8)));
+    assert!(messages.contains(&periodic_heartbeat(2, term, 10)));
+    assert!(messages.contains(&periodic_heartbeat(3, term, 10)));
 }
 
 // 오래된 리더가 보낸 복제 요청은 거절하고, 응답에는 팔로워의 현재 임기와 거절된 요청의 원래 로그 범위를 담는다.
@@ -290,28 +325,50 @@ fn follower_rejects_a_stale_append_with_its_current_term() {
         body: MessageBody::Request(Request::AppendEntries(append)),
     });
     assert_eq!(node.current_term(), current_term);
-    assert_eq!(replies, [Outgoing::send_to(ME, rejection, WhenFull::Wait)]);
+    assert_eq!(
+        expect_peer_sends(replies),
+        [Outgoing::send_to(ME, rejection, WhenFull::Wait)]
+    );
     assert_eq!(node.applied_value("색"), None);
 }
 
-// 재선출된 리더는 거절된 피어만 이전 위치부터 재전송하며, 이전 임기 로그는 이번 임기의 항목이 과반수에 복제될 때 함께 커밋한다.
+// 정상 종료 시 미확정 응답을 반환하고, 재선출된 리더는 거절한 피어만 재시도하며 현재 임기의 항목과 함께 이전 로그를 커밋한다.
 #[test]
 fn reelected_leader_backtracks_without_regressing_on_late_replies() {
     let mut old = leader(&[1, 2]);
     let old_term = old.current_term;
-    let (first, _) = client("첫째");
+    let (first, mut first_result) = client("첫째");
     old.submit(first);
     let (second, mut pending) = client("둘째");
     old.submit(second);
+    let actions = old.on_stop();
+    assert_eq!(actions.len(), 2);
+    assert!(old.on_stop().is_empty());
     let mut follower = old.with_role(Follower::new());
+    assert_eq!(
+        first_result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    );
+    assert_eq!(pending.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    Outbox::default().dispatch(actions, follower.peers());
+    assert_eq!(
+        first_result.try_recv(),
+        Ok(Err(ClientError::OutcomeUnknown))
+    );
     assert_eq!(pending.try_recv(), Ok(Err(ClientError::OutcomeUnknown)));
-    let (request, mut rejected) = client("거절");
-    assert!(follower.on_client_request(request).is_empty());
-    assert_eq!(rejected.try_recv(), Ok(Err(ClientError::NotLeader)));
+    let (request, rejected) = client("거절");
+    expect_client_reply(
+        follower.on_client_request(request),
+        rejected,
+        Err(ClientError::NotLeader),
+    );
     let mut candidate = follower.start_election();
-    let (request, mut rejected) = client("거절");
-    assert!(candidate.on_client_request(request).is_empty());
-    assert_eq!(rejected.try_recv(), Ok(Err(ClientError::NotLeader)));
+    let (request, rejected) = client("거절");
+    expect_client_reply(
+        candidate.on_client_request(request),
+        rejected,
+        Err(ClientError::NotLeader),
+    );
     let mut node = candidate.become_leader();
     let term = node.current_term;
     assert_eq!(node.role.next_index(), &HashMap::from([(1, 3), (2, 3)]));
@@ -336,20 +393,21 @@ fn reelected_leader_backtracks_without_regressing_on_late_replies() {
     assert_eq!((node.commit_index, node.last_applied), (0, 0));
     let (third, mut result) = client("셋째");
     let sends = node.submit(third);
-    node.handle_append_reply(1, append_for(&sends, 1).reply(term, true));
+    let actions = node.handle_append_reply(1, append_for(&sends, 1).reply(term, true));
+    Outbox::default().dispatch(actions, node.peers());
     assert_eq!(result.try_recv(), Ok(Ok(3)));
     assert_eq!((node.commit_index, node.last_applied), (3, 3));
     assert_eq!(node.applied_value("색"), Some("셋째"));
 }
 
-// 단일 노드는 피어 응답 없이 곧바로 적용하며, 높은 임기의 메시지로 물러나도 이미 적용한 값을 보존한다.
+// 단일 노드는 피어 응답 없이 적용하고 성공 응답 동작을 반환하며, 높은 임기로 강등된 뒤에도 적용한 값을 보존한다.
 #[test]
 fn single_node_commits_locally_and_preserves_applied_state_on_demotion() {
     let mut node = leader(&[]);
-    let (request, mut result) = client("빨강");
-    assert!(node.on_client_request(request).is_empty());
-    assert_eq!(result.try_recv(), Ok(Ok(1)));
+    let (request, result) = client("빨강");
+    let actions = node.on_client_request(request);
     assert_eq!((node.commit_index, node.last_applied), (1, 1));
+    expect_client_reply(actions, result, Ok(1));
     let (follower, _) = Box::new(node).on_message(Message {
         from: 1,
         term: 2,
@@ -415,4 +473,57 @@ async fn losing_leadership_or_stopping_resolves_pending_writes() {
         }
         assert_eq!(task.await.unwrap().applied_value("색"), None);
     }
+}
+
+// 미커밋 요청이 있는 리더가 높은 임기의 하트비트로 강등되면 피어 응답과 미확정 클라이언트 응답을 함께 반환한다.
+#[test]
+fn demotion_returns_both_the_peer_reply_and_the_pending_client_reply() {
+    let mut node = leader(&[1]);
+    let (request, mut result) = client("파랑");
+    node.submit(request);
+    let higher_term = node.current_term + 1;
+    let (follower, actions) = Box::new(node).on_message(Message {
+        from: 1,
+        term: higher_term,
+        body: MessageBody::Request(Request::Heartbeat { leader_commit: 0 }),
+    });
+    assert_eq!(follower.current_term(), higher_term);
+    assert_eq!(actions.len(), 2);
+    let heartbeat_reply = Message {
+        from: ME,
+        term: higher_term,
+        body: MessageBody::Response(Response::Heartbeat { success: true }),
+    };
+    let expected = Outgoing::send_to(1, heartbeat_reply, WhenFull::Wait);
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::SendPeer(outgoing) if *outgoing == expected))
+    );
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        Action::ReplyClient {
+            result: Err(ClientError::OutcomeUnknown),
+            ..
+        }
+    )));
+    assert_eq!(result.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    Outbox::default().dispatch(actions, follower.peers());
+    assert_eq!(result.try_recv(), Ok(Err(ClientError::OutcomeUnknown)));
+}
+
+// 리더 태스크가 복제 응답을 기다리는 중 강제 취소되면 정상 종료 동작을 실행할 수 없어도 클라이언트는 미확정 결과를 받는다.
+#[tokio::test(start_paused = true)]
+async fn aborting_the_leader_task_resolves_pending_writes() {
+    let (peer, mut from_node) = mpsc::channel(1);
+    let (_peers, inbox) = mpsc::channel(1);
+    let (clients, requests) = mpsc::channel(1);
+    let node = new_node(ME, InitialRole::Leader, HashMap::from([(1, peer)]));
+    let task = tokio::spawn(node.run_node_with_clients(inbox, requests));
+    let (request, result) = client("파랑");
+    clients.send(request).await.unwrap();
+    recv_append(&mut from_node).await;
+    task.abort();
+    assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+    assert_eq!(result.await.unwrap(), Err(ClientError::OutcomeUnknown));
 }
