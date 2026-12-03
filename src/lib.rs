@@ -12,10 +12,38 @@ use std::fmt;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 
+/// 피어 채널이 가득 찼을 때 이번 송신을 처리하는 방법.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenFull {
+    Wait,
+    Skip,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outgoing {
-    Broadcast(Message),
-    Reply { to: NodeId, message: Message },
+    Broadcast {
+        message: Message,
+        when_full: WhenFull,
+    },
+    Reply {
+        to: NodeId,
+        message: Message,
+        when_full: WhenFull,
+    },
+}
+
+impl Outgoing {
+    pub fn broadcast(message: Message, when_full: WhenFull) -> Self {
+        Self::Broadcast { message, when_full }
+    }
+
+    pub fn reply(to: NodeId, message: Message, when_full: WhenFull) -> Self {
+        Self::Reply {
+            to,
+            message,
+            when_full,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,14 +168,15 @@ impl<R> Node<R> {
             ),
             _ => return (order, None),
         };
-        let reply = Outgoing::Reply {
-            to: message.from,
-            message: Message {
+        let reply = Outgoing::reply(
+            message.from,
+            Message {
                 from: self.id,
                 term,
                 body: MessageBody::Response(response),
             },
-        };
+            WhenFull::Wait,
+        );
         (order, Some(reply))
     }
 
@@ -233,13 +262,13 @@ impl Node<Candidate> {
             return (*self).win_election();
         }
         let request = self.message(MessageBody::Request(Request::RequestVote));
-        (self, Some(Outgoing::Broadcast(request)))
+        (self, Some(Outgoing::broadcast(request, WhenFull::Wait)))
     }
 
     fn win_election(self) -> Step {
         let mut leader = self.become_leader();
-        let heartbeat = leader.heartbeat();
-        (Box::new(leader), Some(Outgoing::Broadcast(heartbeat)))
+        let heartbeat = leader.heartbeat(WhenFull::Wait);
+        (Box::new(leader), Some(heartbeat))
     }
 }
 
@@ -278,9 +307,12 @@ impl ActiveNode for Node<Candidate> {
 }
 
 impl Node<Leader> {
-    fn heartbeat(&mut self) -> Message {
+    fn heartbeat(&mut self, when_full: WhenFull) -> Outgoing {
         self.role.record_send(Instant::now());
-        self.message(MessageBody::Request(Request::Heartbeat))
+        Outgoing::broadcast(
+            self.message(MessageBody::Request(Request::Heartbeat)),
+            when_full,
+        )
     }
 }
 
@@ -301,8 +333,8 @@ impl ActiveNode for Node<Leader> {
     }
 
     fn on_timeout(mut self: Box<Self>) -> Step {
-        let heartbeat = self.heartbeat();
-        (self, Some(Outgoing::Broadcast(heartbeat)))
+        let heartbeat = self.heartbeat(WhenFull::Skip);
+        (self, Some(heartbeat))
     }
 
     fn on_client_data(&mut self, data: Vec<u8>) -> Result<usize, NotLeader> {
@@ -422,7 +454,10 @@ mod tests {
         let (leader, outgoing) = node.on_message(vote(voter, term - 1, term, true));
         assert_eq!(
             outgoing,
-            Some(Outgoing::Broadcast(request(id, term, Request::Heartbeat)))
+            Some(Outgoing::broadcast(
+                request(id, term, Request::Heartbeat),
+                WhenFull::Wait
+            ))
         );
         assert_eq!(
             leader.deadline(),
@@ -598,7 +633,7 @@ mod tests {
         }
     }
 
-    // 세 역할 모두 낮은 임기의 하트비트를 거절하고 같거나 높은 임기는 수락하며, 발신자에게 처리 후의 임기로 응답한다.
+    // 세 역할 모두 하트비트 임기에 따라 수락 여부를 정하고, 발신자 채널에 자리가 날 때까지 처리 후 임기로 응답을 대기시킨다.
     #[tokio::test(start_paused = true)]
     async fn every_role_replies_to_heartbeats_with_its_current_term() {
         for (term, expected_term, success) in [(0, 1, false), (1, 1, true), (2, 2, true)] {
@@ -613,16 +648,17 @@ mod tests {
                 assert_eq!(node.current_term(), expected_term);
                 assert_eq!(
                     reply,
-                    Some(Outgoing::Reply {
-                        to: 1,
-                        message: heartbeat_response(NODE_ID, expected_term, success),
-                    })
+                    Some(Outgoing::reply(
+                        1,
+                        heartbeat_response(NODE_ID, expected_term, success),
+                        WhenFull::Wait
+                    ))
                 );
             }
         }
     }
 
-    // 어떤 역할이든 더 높은 임기의 투표 요청은 갱신 전 임기로 승인하고, 같은 요청의 재전송과 낮은 임기 요청은 거절한다.
+    // 모든 역할은 더 높은 임기의 투표만 승인하고, 승인·거절 모두 채널에 자리가 날 때까지 갱신 전 임기의 응답을 대기시킨다.
     #[tokio::test(start_paused = true)]
     async fn higher_vote_request_replies_with_previous_term_then_follows() {
         let (candidate, _) = follower_with_ids(&[1]).on_timeout();
@@ -637,10 +673,11 @@ mod tests {
             let (mut node, reply) = node.on_message(request(1, term, Request::RequestVote));
             assert_eq!(
                 reply,
-                Some(Outgoing::Reply {
-                    to: 1,
-                    message: vote(NODE_ID, before, term, true)
-                })
+                Some(Outgoing::reply(
+                    1,
+                    vote(NODE_ID, before, term, true),
+                    WhenFull::Wait
+                ))
             );
             assert_eq!(node.current_term(), term);
             for older_or_equal in [term - 1, term] {
@@ -649,10 +686,11 @@ mod tests {
                 node = next;
                 assert_eq!(
                     reply,
-                    Some(Outgoing::Reply {
-                        to: 1,
-                        message: vote(NODE_ID, term, older_or_equal, false)
-                    })
+                    Some(Outgoing::reply(
+                        1,
+                        vote(NODE_ID, term, older_or_equal, false),
+                        WhenFull::Wait
+                    ))
                 );
             }
             assert_follower_timer_resets(node).await;
@@ -670,7 +708,7 @@ mod tests {
         assert!(candidate.record_vote(2, 4));
     }
 
-    // 팔로워의 임기 갱신, 후보자의 재선거와 과반수 전 득표, 리더의 하트비트 전송은 기존 박스를 재사용한다.
+    // 역할이 유지되는 메시지 처리와 재선거는 기존 박스를 재사용하고, 리더의 주기적 하트비트는 가득 찬 채널을 건너뛴다.
     #[tokio::test(start_paused = true)]
     async fn unchanged_roles_reuse_the_box() {
         let follower = follower_with_ids(&[1, 2, 4]);
@@ -692,25 +730,23 @@ mod tests {
         assert!(std::ptr::addr_eq(address, &*leader));
         assert_eq!(
             heartbeat,
-            Some(Outgoing::Broadcast(request(
-                NODE_ID,
-                term,
-                Request::Heartbeat
-            )))
+            Some(Outgoing::broadcast(
+                request(NODE_ID, term, Request::Heartbeat),
+                WhenFull::Skip
+            ))
         );
     }
 
-    // 후보자는 재선거 때 자기 표부터 다시 세며 이전 선거의 표, 중복표, 비멤버의 표를 제외하고 과반수에서 당선된다.
+    // 후보자는 선거마다 채널 공간을 기다리는 투표 요청을 보내고, 자기 표와 이번 선거에서 받은 서로 다른 멤버의 표로 과반수를 판단한다.
     #[tokio::test(start_paused = true)]
     async fn candidate_restarts_election_and_counts_distinct_votes_for_this_term() {
         let (node, ballot) = follower_with_ids(&[1, 2, 4]).on_timeout();
         assert_eq!(
             ballot,
-            Some(Outgoing::Broadcast(request(
-                NODE_ID,
-                1,
-                Request::RequestVote
-            )))
+            Some(Outgoing::broadcast(
+                request(NODE_ID, 1, Request::RequestVote),
+                WhenFull::Wait
+            ))
         );
         let (node, outgoing) = node.on_message(vote(1, 0, 1, true));
         assert_eq!(outgoing, None);
@@ -718,11 +754,10 @@ mod tests {
         let (mut node, ballot) = node.on_timeout();
         assert_eq!(
             ballot,
-            Some(Outgoing::Broadcast(request(
-                NODE_ID,
-                2,
-                Request::RequestVote
-            )))
+            Some(Outgoing::broadcast(
+                request(NODE_ID, 2, Request::RequestVote),
+                WhenFull::Wait
+            ))
         );
         let deadline = node.deadline();
         assert_election_interval(deadline);
@@ -740,7 +775,7 @@ mod tests {
         assert_wins_with_vote(node, 1);
     }
 
-    // 마감 1ms 전 같은 임기의 투표 요청을 거절하고 반대 응답을 받아도 후보자는 원래 선거 마감을 유지한다.
+    // 후보자는 같은 임기의 투표 요청에 대기 가능한 거절 응답을 만들고 반대표를 받아도 원래 선거 마감을 유지한다.
     #[tokio::test(start_paused = true)]
     async fn same_term_vote_messages_preserve_candidate_deadline() {
         let (node, _) = follower_with_ids(&[1, 2]).on_timeout();
@@ -749,10 +784,11 @@ mod tests {
         let (node, reply) = node.on_message(request(1, 1, Request::RequestVote));
         assert_eq!(
             reply,
-            Some(Outgoing::Reply {
-                to: 1,
-                message: vote(NODE_ID, 1, 1, false)
-            })
+            Some(Outgoing::reply(
+                1,
+                vote(NODE_ID, 1, 1, false),
+                WhenFull::Wait
+            ))
         );
         assert_eq!(node.deadline(), deadline);
         let (node, outgoing) = node.on_message(vote(1, 1, 1, false));
@@ -784,7 +820,7 @@ mod tests {
         }
     }
 
-    // 자기 자신만 있는 노드는 첫 선거에서 자기 표로 과반수가 되어 임기 1의 리더가 된다.
+    // 단일 노드는 자기 표로 당선되어 첫 하트비트에 대기 정책을 지정하고 다음 송신을 50ms 뒤로 예약한다.
     #[tokio::test(start_paused = true)]
     async fn single_node_wins_with_its_own_vote() {
         let node = follower_with_ids(&[NODE_ID]);
@@ -792,7 +828,10 @@ mod tests {
         let (node, heartbeat) = node.on_timeout();
         assert_eq!(
             heartbeat,
-            Some(Outgoing::Broadcast(request(NODE_ID, 1, Request::Heartbeat)))
+            Some(Outgoing::broadcast(
+                request(NODE_ID, 1, Request::Heartbeat),
+                WhenFull::Wait
+            ))
         );
         assert_eq!(
             node.deadline(),
@@ -963,9 +1002,9 @@ mod tests {
         assert_follower_timer_resets(node).await;
     }
 
-    // 막히거나 닫힌 피어가 있어도 초기 리더는 생성 50ms 뒤부터 50ms마다 다른 피어에 하트비트를 보내며, 막힌 피어에는 하나만 대기한다.
+    // 초기 리더는 정상 피어에 50ms마다 하트비트를 보내고, 막힌 피어는 채널이 비어도 다음 주기가 되어야 한 건을 받는다.
     #[tokio::test(start_paused = true)]
-    async fn heartbeats_coalesce_for_a_blocked_peer() {
+    async fn periodic_heartbeat_skips_a_full_peer_until_the_next_tick() {
         let (ready, mut ready_inbox) = mpsc::channel(1);
         let (blocked, mut blocked_inbox) = mpsc::channel(1);
         let (closed, closed_inbox) = mpsc::channel(1);
@@ -986,15 +1025,43 @@ mod tests {
             assert_eq!(Instant::now() - start, EXPECTED_HEARTBEAT_INTERVAL * period);
         }
         assert_eq!(blocked_inbox.try_recv(), Ok(filler));
-        assert_eq!(blocked_inbox.recv().await, Some(heartbeat));
         assert!(
             timeout(Duration::from_millis(49), blocked_inbox.recv())
                 .await
                 .is_err()
         );
+        assert_eq!(blocked_inbox.recv().await, Some(heartbeat));
+        assert_eq!(Instant::now() - start, EXPECTED_HEARTBEAT_INTERVAL * 5);
+        assert_eq!(
+            blocked_inbox.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        );
         drop(sender);
         let node = task.await.unwrap();
         assert_eq!(node.current_term(), 0);
+    }
+
+    // 당선 직후 막힌 피어는 채널이 비면 다음 50ms 주기를 기다리지 않고 첫 하트비트를 받는다.
+    #[tokio::test(start_paused = true)]
+    async fn election_heartbeat_waits_for_a_full_peer() {
+        let (ready, mut ready_inbox) = mpsc::channel(1);
+        let (blocked, mut blocked_inbox) = mpsc::channel(1);
+        let filler = request(1, 0, Request::Data(vec![]));
+        blocked.try_send(filler.clone()).unwrap();
+        let (candidate, _) = follower(HashMap::from([(1, ready), (2, blocked)])).on_timeout();
+        let (sender, inbox) = mpsc::channel(1);
+        let task = tokio::spawn(candidate.run_node(inbox));
+        sender.send(vote(1, 0, 1, true)).await.unwrap();
+
+        let heartbeat = request(NODE_ID, 1, Request::Heartbeat);
+        assert_eq!(ready_inbox.recv().await, Some(heartbeat.clone()));
+        let elected_at = Instant::now();
+        advance(Duration::from_millis(20)).await;
+        assert_eq!(blocked_inbox.try_recv(), Ok(filler));
+        assert_eq!(blocked_inbox.recv().await, Some(heartbeat));
+        assert_eq!(Instant::now() - elected_at, Duration::from_millis(20));
+        drop(sender);
+        task.await.unwrap();
     }
 
     // 닫히거나 가득 찬 피어가 있어도 후보자는 투표 응답을 처리하며, 막힌 채널이 비면 대기 중인 요청을 전달한다.
